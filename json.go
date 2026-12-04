@@ -7,6 +7,10 @@ import (
 	"net/http"
 )
 
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
 // DefaultMaxBodyBytes is the default maximum request body size (1 MiB) enforced
 // by ReadJSON and ReadRawBody.
 const DefaultMaxBodyBytes int64 = 1 << 20
@@ -81,5 +85,5 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 
 // WriteError writes a JSON error object {"error": msg} with the given status code.
 func WriteError(w http.ResponseWriter, status int, msg string) {
-	WriteJSON(w, status, map[string]string{"error": msg})
+	WriteJSON(w, status, errorResponse{Error: msg})
 }

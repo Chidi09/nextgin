@@ -58,45 +58,64 @@ func RateLimitWithConfig(cfg RateLimitConfig) Middleware {
 		lastSeen time.Time
 	}
 
-	var (
+	type shard struct {
 		mu        sync.Mutex
-		buckets   = make(map[string]*bucket)
-		lastSweep = rateLimitNow()
-	)
+		buckets   map[string]*bucket
+		lastSweep time.Time
+	}
+
+	numShards := 32
+	if maxEntries < numShards {
+		numShards = 1
+	}
+	perShardMax := max(1, (maxEntries+numShards-1)/numShards)
+	shards := make([]shard, numShards)
+	nowInit := rateLimitNow()
+	for i := range shards {
+		shards[i] = shard{
+			buckets:   make(map[string]*bucket),
+			lastSweep: nowInit,
+		}
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ip := clientIP(r, cfg.TrustForwardedHeaders)
 			now := rateLimitNow()
 
-			mu.Lock()
-			if now.Sub(lastSweep) >= idleTTL || len(buckets) >= maxEntries {
-				for k, b := range buckets {
-					if now.Sub(b.lastSeen) >= idleTTL {
-						delete(buckets, k)
-					}
-				}
-				lastSweep = now
+			sh := &shards[0]
+			if numShards > 1 {
+				sh = &shards[fnv1a32(ip)&31]
 			}
 
-			b, ok := buckets[ip]
+			sh.mu.Lock()
+			if now.Sub(sh.lastSweep) >= idleTTL || len(sh.buckets) >= perShardMax {
+				for k, b := range sh.buckets {
+					if now.Sub(b.lastSeen) >= idleTTL {
+						delete(sh.buckets, k)
+					}
+				}
+				sh.lastSweep = now
+			}
+
+			b, ok := sh.buckets[ip]
 			if !ok {
 				// If still at capacity after sweeping stale entries, evict one oldest entry.
-				if len(buckets) >= maxEntries {
+				if len(sh.buckets) >= perShardMax {
 					var oldestKey string
 					var oldestTime time.Time
-					for k, v := range buckets {
+					for k, v := range sh.buckets {
 						if oldestKey == "" || v.lastSeen.Before(oldestTime) {
 							oldestKey = k
 							oldestTime = v.lastSeen
 						}
 					}
 					if oldestKey != "" {
-						delete(buckets, oldestKey)
+						delete(sh.buckets, oldestKey)
 					}
 				}
 				b = &bucket{tokens: float64(cfg.Burst), lastSeen: now}
-				buckets[ip] = b
+				sh.buckets[ip] = b
 			} else {
 				elapsed := now.Sub(b.lastSeen).Seconds()
 				if elapsed > 0 {
@@ -110,17 +129,26 @@ func RateLimitWithConfig(cfg RateLimitConfig) Middleware {
 				if waitSec < 1 {
 					waitSec = 1
 				}
-				mu.Unlock()
+				sh.mu.Unlock()
 				w.Header().Set("Retry-After", strconv.Itoa(waitSec))
 				WriteError(w, http.StatusTooManyRequests, "too many requests")
 				return
 			}
 			b.tokens--
-			mu.Unlock()
+			sh.mu.Unlock()
 
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+func fnv1a32(s string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
 }
 
 func clientIP(r *http.Request, trustForwarded bool) string {
@@ -134,8 +162,14 @@ func clientIP(r *http.Request, trustForwarded bool) string {
 			return xri
 		}
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+	ra := r.RemoteAddr
+	if len(ra) > 0 && ra[0] != '[' {
+		if colon := strings.LastIndexByte(ra, ':'); colon > 0 && strings.IndexByte(ra[:colon], ':') < 0 {
+			return ra[:colon]
+		}
+	}
+	if host, _, err := net.SplitHostPort(ra); err == nil && host != "" {
 		return host
 	}
-	return r.RemoteAddr
+	return ra
 }

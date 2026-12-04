@@ -18,23 +18,83 @@ var gzipWriterPool = sync.Pool{
 	},
 }
 
+var gzipRespWriterPool = sync.Pool{
+	New: func() any {
+		return &gzipResponseWriter{}
+	},
+}
+
 func acceptsGzip(r *http.Request) bool {
 	if r.Method == http.MethodHead || r.Header.Get("Range") != "" {
 		return false
 	}
-	ae := strings.ToLower(r.Header.Get("Accept-Encoding"))
-	if ae == "" {
-		return false
-	}
-	for _, part := range strings.Split(ae, ",") {
-		part = strings.TrimSpace(part)
-		name, params, _ := strings.Cut(part, ";")
-		if strings.TrimSpace(name) == "gzip" {
-			if strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0") &&
-				!strings.Contains(strings.ReplaceAll(params, " ", ""), "q=0.") {
+	ae := r.Header.Get("Accept-Encoding")
+	for len(ae) > 0 {
+		var part string
+		if comma := strings.IndexByte(ae, ','); comma >= 0 {
+			part = ae[:comma]
+			ae = ae[comma+1:]
+		} else {
+			part = ae
+			ae = ""
+		}
+		// Trim leading/trailing ASCII whitespace.
+		for len(part) > 0 && (part[0] == ' ' || part[0] == '\t') {
+			part = part[1:]
+		}
+		for len(part) > 0 && (part[len(part)-1] == ' ' || part[len(part)-1] == '\t') {
+			part = part[:len(part)-1]
+		}
+		name := part
+		var params string
+		if semi := strings.IndexByte(part, ';'); semi >= 0 {
+			name = part[:semi]
+			params = part[semi+1:]
+			for len(name) > 0 && (name[len(name)-1] == ' ' || name[len(name)-1] == '\t') {
+				name = name[:len(name)-1]
+			}
+		}
+		if len(name) == 4 && strings.EqualFold(name, "gzip") {
+			if params != "" && isQZero(params) {
 				return false
 			}
 			return true
+		}
+	}
+	return false
+}
+
+func isQZero(params string) bool {
+	for i := 0; i < len(params); i++ {
+		if params[i] == 'q' || params[i] == 'Q' {
+			j := i + 1
+			for j < len(params) && (params[j] == ' ' || params[j] == '\t') {
+				j++
+			}
+			if j < len(params) && params[j] == '=' {
+				j++
+				for j < len(params) && (params[j] == ' ' || params[j] == '\t') {
+					j++
+				}
+				if j < len(params) && params[j] == '0' {
+					if j+1 >= len(params) || params[j+1] != '.' {
+						return true
+					}
+					// Check e.g. q=0.000
+					k := j + 2
+					allZero := true
+					for k < len(params) && params[k] >= '0' && params[k] <= '9' {
+						if params[k] != '0' {
+							allZero = false
+							break
+						}
+						k++
+					}
+					if allZero {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -110,7 +170,12 @@ type gzipResponseWriter struct {
 }
 
 func newGzipResponseWriter(w http.ResponseWriter) *gzipResponseWriter {
-	return &gzipResponseWriter{w: w}
+	g := gzipRespWriterPool.Get().(*gzipResponseWriter)
+	g.w = w
+	g.gz = nil
+	g.wroteHeader = false
+	g.compressing = false
+	return g
 }
 
 func (g *gzipResponseWriter) Header() http.Header {
@@ -167,4 +232,8 @@ func (g *gzipResponseWriter) Close() {
 		gzipWriterPool.Put(g.gz)
 		g.gz = nil
 	}
+	g.w = nil
+	g.wroteHeader = false
+	g.compressing = false
+	gzipRespWriterPool.Put(g)
 }

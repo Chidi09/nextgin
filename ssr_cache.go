@@ -2,7 +2,6 @@ package nextgin
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"net/http"
 	"strconv"
@@ -47,7 +46,7 @@ type ssrCacheEntry struct {
 	staleUntil time.Time
 
 	revalidating bool
-	elem         *list.Element
+	lastHit      atomic.Int64
 }
 
 type ssrFlight struct {
@@ -69,11 +68,11 @@ type ssrCache struct {
 	cfg           SSRCacheConfig
 	bypassCookies map[string]struct{}
 
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	entries  map[string]*ssrCacheEntry
-	lru      *list.List // front = most recently used
 	inflight map[string]*ssrFlight
 
+	clock     atomic.Int64
 	hits      atomic.Int64
 	staleHits atomic.Int64
 	coalesced atomic.Int64
@@ -102,7 +101,6 @@ func newSSRCache(cfg SSRCacheConfig) *ssrCache {
 		cfg:           cfg,
 		bypassCookies: bypass,
 		entries:       make(map[string]*ssrCacheEntry, min(cfg.MaxEntries, 64)),
-		lru:           list.New(),
 		inflight:      make(map[string]*ssrFlight),
 	}
 }
@@ -153,12 +151,10 @@ func (c *ssrCache) Purge(prefix string) {
 	defer c.mu.Unlock()
 	if prefix == "" {
 		clear(c.entries)
-		c.lru.Init()
 		return
 	}
 	for k, e := range c.entries {
 		if strings.HasPrefix(e.path, prefix) {
-			c.lru.Remove(e.elem)
 			delete(c.entries, k)
 		}
 	}
@@ -166,9 +162,9 @@ func (c *ssrCache) Purge(prefix string) {
 
 // Stats returns a snapshot of SSR cache counters.
 func (c *ssrCache) Stats() *SSRCacheStats {
-	c.mu.Lock()
+	c.mu.RLock()
 	entries := len(c.entries)
-	c.mu.Unlock()
+	c.mu.RUnlock()
 	return &SSRCacheStats{
 		Entries:   entries,
 		Hits:      c.hits.Load(),
@@ -188,17 +184,28 @@ func (c *ssrCache) serve(w http.ResponseWriter, r *http.Request, upstream http.H
 	key := ssrCacheKey(r)
 	now := time.Now()
 
+	// Fast concurrent read path for fresh cache hits.
+	c.mu.RLock()
+	if e, ok := c.entries[key]; ok && now.Before(e.freshUntil) {
+		e.lastHit.Store(c.clock.Add(1))
+		c.mu.RUnlock()
+		c.hits.Add(1)
+		writeCachedEntry(w, r, e, "cache-hit", debugHeaders)
+		return
+	}
+	c.mu.RUnlock()
+
 	c.mu.Lock()
 	if e, ok := c.entries[key]; ok {
 		if now.Before(e.freshUntil) {
-			c.lru.MoveToFront(e.elem)
+			e.lastHit.Store(c.clock.Add(1))
 			c.mu.Unlock()
 			c.hits.Add(1)
 			writeCachedEntry(w, r, e, "cache-hit", debugHeaders)
 			return
 		}
 		if now.Before(e.staleUntil) {
-			c.lru.MoveToFront(e.elem)
+			e.lastHit.Store(c.clock.Add(1))
 			needRevalidate := !e.revalidating
 			if needRevalidate {
 				e.revalidating = true
@@ -212,7 +219,6 @@ func (c *ssrCache) serve(w http.ResponseWriter, r *http.Request, upstream http.H
 			return
 		}
 		// Expired past stale window: remove before coalescing a fresh render.
-		c.lru.Remove(e.elem)
 		delete(c.entries, key)
 	}
 
@@ -300,20 +306,25 @@ func (c *ssrCache) serve(w http.ResponseWriter, r *http.Request, upstream http.H
 }
 
 func (c *ssrCache) putLocked(entry *ssrCacheEntry) {
-	if old, ok := c.entries[entry.key]; ok {
-		c.lru.Remove(old.elem)
-		delete(c.entries, entry.key)
-	}
-	entry.elem = c.lru.PushFront(entry)
+	entry.lastHit.Store(c.clock.Add(1))
 	c.entries[entry.key] = entry
 	for len(c.entries) > c.cfg.MaxEntries {
-		back := c.lru.Back()
-		if back == nil {
+		var victimKey string
+		var oldestSeq int64
+		for k, e := range c.entries {
+			if k == entry.key {
+				continue
+			}
+			seq := e.lastHit.Load()
+			if victimKey == "" || seq < oldestSeq {
+				victimKey = k
+				oldestSeq = seq
+			}
+		}
+		if victimKey == "" {
 			break
 		}
-		victim := back.Value.(*ssrCacheEntry)
-		c.lru.Remove(back)
-		delete(c.entries, victim.key)
+		delete(c.entries, victimKey)
 		c.evictions.Add(1)
 	}
 }

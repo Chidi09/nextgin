@@ -21,6 +21,7 @@ type Router struct {
 	root        *Router
 	prefix      string
 	middlewares []Middleware
+	compiled    http.Handler
 	routes      *[]ExportRoute
 	hasFallback bool
 }
@@ -28,9 +29,11 @@ type Router struct {
 // NewRouter creates a new Router with no middleware attached.
 func NewRouter() *Router {
 	routes := []ExportRoute{}
+	mux := http.NewServeMux()
 	r := &Router{
-		mux:    http.NewServeMux(),
-		routes: &routes,
+		mux:      mux,
+		compiled: mux,
+		routes:   &routes,
 	}
 	r.root = r
 	return r
@@ -43,6 +46,9 @@ func NewRouter() *Router {
 // wraps routes registered through that sub-router.
 func (r *Router) Use(mw ...Middleware) {
 	r.middlewares = append(r.middlewares, mw...)
+	if r == r.root {
+		r.compiled = applyMiddleware(r.mux, r.middlewares)
+	}
 }
 
 // Group creates a sub-router sharing the underlying ServeMux with an added
@@ -133,7 +139,10 @@ func (r *Router) Routes() []ExportRoute {
 // ServeMux.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	root := r.root
-	h := applyMiddleware(root.mux, root.middlewares)
+	h := root.compiled
+	if h == nil {
+		h = root.mux
+	}
 	h.ServeHTTP(w, req)
 }
 
