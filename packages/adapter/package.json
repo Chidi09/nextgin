@@ -1,6 +1,6 @@
 {
   "name": "@nextgin/adapter",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Next.js build adapter and CLI for the zero-dependency pure-Go nextgin runtime",
   "homepage": "https://next-gin.dev",
   "repository": {

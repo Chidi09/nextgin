@@ -58,8 +58,8 @@ export function validateInitOptions(opts: InitOptions): {
     modulePath,
     layout,
     force: opts.force === true,
-    nextginVersion: opts.nextginVersion ?? 'v0.1.0',
-    adapterVersion: opts.adapterVersion ?? '^0.1.0',
+    nextginVersion: opts.nextginVersion ?? 'v0.2.0',
+    adapterVersion: opts.adapterVersion ?? '^0.2.0',
   }
 }
 
