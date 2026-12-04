@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -84,6 +85,13 @@ func NewFrontend(dir string, cfg Config) (*Frontend, error) {
 		StartupTimeout:        cfg.StartupTimeout,
 		ShutdownGrace:         cfg.ShutdownGrace,
 		TrustForwardedHeaders: cfg.TrustForwardedHeaders,
+		DisableCompression:    cfg.DisableCompression,
+		RewriteWorkerRequest:  cfg.RewriteWorkerRequest,
+		MaxInFlightPerWorker:  cfg.MaxInFlightPerWorker,
+		QueueTimeout:          cfg.QueueTimeout,
+		HealthCheckInterval:   cfg.HealthCheckInterval,
+		MaxWorkerRequests:     cfg.MaxWorkerRequests,
+		WarmupPaths:           cfg.WarmupPaths,
 		Logger:                cfg.Logger,
 	})
 	if err != nil {
@@ -91,7 +99,9 @@ func NewFrontend(dir string, cfg Config) (*Frontend, error) {
 	}
 	h, err := NewHandler(m, assets, pool, HandlerOptions{
 		DisablePrerendered: cfg.DisablePrerendered,
+		DisableCompression: cfg.DisableCompression,
 		DebugHeaders:       cfg.DebugHeaders || os.Getenv("NEXTGIN_DEBUG_HEADERS") == "1",
+		SSRCache:           cfg.SSRCache,
 	})
 	if err != nil {
 		_ = pool.Close()
@@ -108,12 +118,33 @@ func (f *Frontend) Close() error {
 	return f.pool.Close()
 }
 
+// PurgeSSRCache evicts cached SSR entries whose path starts with prefix, or
+// clears the entire SSR cache when prefix is empty.
+func (f *Frontend) PurgeSSRCache(prefix string) {
+	if h, ok := f.Handler.(*Handler); ok {
+		h.PurgeSSRCache(prefix)
+	}
+}
+
+// Stats returns a snapshot of worker pool and handler stats.
+func (f *Frontend) Stats() RuntimeStats {
+	var out RuntimeStats
+	if f.pool != nil {
+		out.Pool = f.pool.Stats()
+	}
+	if h, ok := f.Handler.(*Handler); ok {
+		out.Handler = h.Stats()
+	}
+	return out
+}
+
 func devProxy(raw string, log *slog.Logger) (http.Handler, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
 		return nil, fmt.Errorf("nextgin: invalid dev URL %q", raw)
 	}
 	return &httputil.ReverseProxy{
+		BufferPool:    proxyBufferPool,
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(u)
@@ -141,6 +172,60 @@ func initFrontend(dir string, cfg Config, target TargetKind) (*Frontend, error) 
 	default:
 		return nil, fmt.Errorf("nextgin: unsupported target %q", target)
 	}
+}
+
+func (a *App) startInternalSocket() error {
+	sockDir := a.cfg.SocketDir
+	if sockDir == "" {
+		sockDir = os.TempDir()
+	}
+	name := fmt.Sprintf("nextgin-%d-api.sock", os.Getpid())
+	sock := filepath.Join(sockDir, name)
+	if len(sock) > 103 {
+		sock = filepath.Join("/tmp", name)
+	}
+	if len(sock) > 103 {
+		return fmt.Errorf("nextgin: internal socket path %q exceeds 103 bytes", sock)
+	}
+	_ = os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		return fmt.Errorf("nextgin: listen internal socket %s: %w", sock, err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sock)
+		return fmt.Errorf("nextgin: chmod internal socket %s: %w", sock, err)
+	}
+	srv := &http.Server{
+		Handler:           a.Router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	a.internalSock = sock
+	a.internalSrv = srv
+	a.cfg.Env = append(append([]string(nil), a.cfg.Env...), InternalSockEnv+"="+sock)
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.cfg.loggerOrDefault().Warn("nextgin: internal socket server exited", "err", err)
+		}
+	}()
+	return nil
+}
+
+func (a *App) closeInternalSocket() error {
+	var err error
+	if a.internalSrv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err = a.internalSrv.Shutdown(ctx)
+		cancel()
+		a.internalSrv = nil
+	}
+	if a.internalSock != "" {
+		_ = os.Remove(a.internalSock)
+		a.internalSock = ""
+	}
+	return err
 }
 
 func (a *App) runTarget(addr string) error {

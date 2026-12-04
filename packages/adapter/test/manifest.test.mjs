@@ -17,6 +17,9 @@ test('fully static pages are served by Go', () => {
   assert.equal(home.headers['content-type'], 'text/html; charset=utf-8')
   assert.equal(home.headers['cache-control'], 's-maxage=31536000')
   assert.equal(home.headers['x-next-cache-tags'], undefined, 'internal header must be stripped')
+  assert.equal(home.rscFile, 'prerendered/index.rsc')
+  assert.equal(home.rscHeaders['content-type'], 'text/x-component')
+  assert.ok(copies.some((c) => c.to === 'prerendered/index.rsc'))
 })
 
 test('ISR, internal and RSC sibling outputs are left to the worker', () => {

@@ -28,9 +28,37 @@ const ReadyLine = "NEXT_WORKER_READY"
 const maxSocketPath = 103
 
 const (
-	reprobeInterval = 100 * time.Millisecond
-	reprobeTimeout  = 5 * time.Second
+	reprobeInterval     = 100 * time.Millisecond
+	reprobeTimeout      = 5 * time.Second
+	proxyBufSize        = 32 * 1024
+	workerPingPath      = "/_nextgin/worker-ping"
+	healthProbeTimeout  = 2 * time.Second
+	healthFailThreshold = 3
 )
+
+type sliceBufferPool struct {
+	pool sync.Pool
+}
+
+var proxyBufferPool = &sliceBufferPool{
+	pool: sync.Pool{
+		New: func() any {
+			b := make([]byte, proxyBufSize)
+			return &b
+		},
+	},
+}
+
+func (p *sliceBufferPool) Get() []byte {
+	return *p.pool.Get().(*[]byte)
+}
+
+func (p *sliceBufferPool) Put(b []byte) {
+	if cap(b) == proxyBufSize {
+		b = b[:proxyBufSize]
+		p.pool.Put(&b)
+	}
+}
 
 // PoolConfig configures the worker supervisor.
 type PoolConfig struct {
@@ -53,7 +81,21 @@ type PoolConfig struct {
 	// TrustForwardedHeaders forwards inbound X-Forwarded-* unchanged (use only
 	// behind a trusted proxy); otherwise they are set from the connection.
 	TrustForwardedHeaders bool
-	Logger                *slog.Logger
+	// DisableCompression stops stripping Accept-Encoding from worker requests.
+	DisableCompression bool
+	// RewriteWorkerRequest optionally customizes outbound worker requests.
+	RewriteWorkerRequest func(out, in *http.Request)
+	// MaxInFlightPerWorker caps concurrent requests per worker (0 = unlimited).
+	MaxInFlightPerWorker int
+	// QueueTimeout bounds how long requests wait when all workers are at cap.
+	QueueTimeout time.Duration
+	// HealthCheckInterval probes /_nextgin/worker-ping and restarts wedged workers.
+	HealthCheckInterval time.Duration
+	// MaxWorkerRequests triggers rolling worker recycling after N requests.
+	MaxWorkerRequests int64
+	// WarmupPaths lists routes hit on each worker before marking it ready.
+	WarmupPaths []string
+	Logger      *slog.Logger
 
 	// command builds the worker process; overridable in tests.
 	command func(ctx context.Context, sock string) *exec.Cmd
@@ -73,15 +115,26 @@ type Pool struct {
 
 	readyMu sync.Mutex
 	readyCh chan struct{} // closed & replaced whenever a worker becomes ready
+
+	slotMu    sync.Mutex
+	slotCh    chan struct{} // closed & replaced whenever a worker slot frees
+	recycling atomic.Bool
 }
 
 type worker struct {
-	id      int
-	sock    string
-	proxy   *httputil.ReverseProxy
-	tr      *http.Transport
-	ready   atomic.Bool
-	probing atomic.Bool
+	id            int
+	sock          string
+	proxy         *httputil.ReverseProxy
+	tr            *http.Transport
+	ready         atomic.Bool
+	draining      atomic.Bool
+	probing       atomic.Bool
+	inFlight      atomic.Int64
+	served        atomic.Int64
+	totalRequests atomic.Int64
+	totalErrors   atomic.Int64
+	restarts      atomic.Int64
+	startedAt     atomic.Int64
 
 	mu  sync.Mutex
 	cmd *exec.Cmd
@@ -102,6 +155,9 @@ func StartPool(cfg PoolConfig) (*Pool, error) {
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = 10 * time.Second
 	}
+	if cfg.MaxInFlightPerWorker > 0 && cfg.QueueTimeout <= 0 {
+		cfg.QueueTimeout = 2 * time.Second
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -116,7 +172,13 @@ func StartPool(cfg PoolConfig) (*Pool, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	p := &Pool{cfg: cfg, ctx: ctx, cancel: cancel, readyCh: make(chan struct{})}
+	p := &Pool{
+		cfg:     cfg,
+		ctx:     ctx,
+		cancel:  cancel,
+		readyCh: make(chan struct{}),
+		slotCh:  make(chan struct{}),
+	}
 	for i := 0; i < cfg.Workers; i++ {
 		sock, err := socketPath(sockDir, i)
 		if err != nil {
@@ -139,6 +201,10 @@ func StartPool(cfg PoolConfig) (*Pool, error) {
 
 	select {
 	case <-allReady:
+		if cfg.HealthCheckInterval > 0 {
+			p.wg.Add(1)
+			go p.runHealthChecks()
+		}
 		cfg.Logger.Info("nextgin: workers ready", "count", len(p.workers), "runtime", cfg.Runtime)
 		return p, nil
 	case <-time.After(cfg.StartupTimeout):
@@ -176,6 +242,8 @@ func (p *Pool) newWorker(id int, sock string) *worker {
 		},
 		MaxIdleConns:        512,
 		MaxIdleConnsPerHost: 512,
+		ReadBufferSize:      proxyBufSize,
+		WriteBufferSize:     16 * 1024,
 		// Shorter than the worker's keepAliveTimeout (65s) to avoid reusing a
 		// connection Node is closing.
 		IdleConnTimeout: 60 * time.Second,
@@ -183,9 +251,12 @@ func (p *Pool) newWorker(id int, sock string) *worker {
 		DisableCompression: true,
 	}
 	trust := p.cfg.TrustForwardedHeaders
+	disableCompression := p.cfg.DisableCompression
+	rewriteHook := p.cfg.RewriteWorkerRequest
 	w.tr = tr
 	w.proxy = &httputil.ReverseProxy{
-		Transport: tr,
+		Transport:  tr,
+		BufferPool: proxyBufferPool,
 		// Flush every write immediately: required for React Suspense / RSC
 		// streaming to reach the client chunk by chunk.
 		FlushInterval: -1,
@@ -193,6 +264,22 @@ func (p *Pool) newWorker(id int, sock string) *worker {
 			pr.Out.URL.Scheme = "http"
 			pr.Out.URL.Host = "nextgin-worker"
 			pr.Out.Host = pr.In.Host // Next uses Host for absolute URLs and Server Action origin checks.
+			// Fail-closed: never trust client-supplied SSR context headers.
+			pr.Out.Header.Del(SSRContextHeader)
+			if v, ok := ssrContextFromRequest(pr.In); ok {
+				if encoded, err := encodeSSRContextHeader(v); err == nil {
+					pr.Out.Header.Set(SSRContextHeader, encoded)
+				} else {
+					p.cfg.Logger.Warn("nextgin: failed to encode SSR context", "err", err)
+				}
+			}
+			if !disableCompression {
+				// Let Go handle gzip across all cores instead of Node's single-threaded event loop.
+				pr.Out.Header.Del("Accept-Encoding")
+			}
+			if rewriteHook != nil {
+				rewriteHook(pr.Out, pr.In)
+			}
 			if trust {
 				for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
 					if v := pr.In.Header.Values(h); len(v) > 0 {
@@ -219,6 +306,7 @@ func (p *Pool) newWorker(id int, sock string) *worker {
 				}
 			}
 			p.cfg.Logger.Error("nextgin: worker proxy error", "worker", id, "path", r.URL.Path, "err", err)
+			w.totalErrors.Add(1)
 			rw.WriteHeader(http.StatusBadGateway)
 		},
 	}
@@ -242,10 +330,16 @@ func replayable(r *http.Request) bool {
 func (p *Pool) supervise(w *worker, onReady func()) {
 	defer p.wg.Done()
 	backoff := 100 * time.Millisecond
+	firstStart := true
 	for !p.closing.Load() {
+		if !firstStart {
+			w.restarts.Add(1)
+		}
+		firstStart = false
 		started := time.Now()
 		err := p.runOnce(w, onReady)
 		w.ready.Store(false)
+		w.draining.Store(false)
 		w.tr.CloseIdleConnections()
 		if p.closing.Load() {
 			return
@@ -290,10 +384,14 @@ func (p *Pool) runOnce(w *worker, onReady func()) error {
 	w.mu.Lock()
 	w.cmd = cmd
 	w.mu.Unlock()
+	w.served.Store(0)
+	w.draining.Store(false)
+	w.startedAt.Store(time.Now().UnixNano())
 
 	log := p.cfg.Logger.With("worker", w.id)
 	go p.pipeLogs(stderr, log, nil)
 	p.pipeLogs(stdout, log, func() {
+		p.warmupWorker(w)
 		w.ready.Store(true)
 		p.signalReady()
 		onReady()
@@ -404,6 +502,100 @@ func (p *Pool) signalReady() {
 	p.readyMu.Unlock()
 }
 
+func (p *Pool) signalSlot() {
+	p.slotMu.Lock()
+	close(p.slotCh)
+	p.slotCh = make(chan struct{})
+	p.slotMu.Unlock()
+}
+
+func (p *Pool) runHealthChecks() {
+	defer p.wg.Done()
+	ticker := time.NewTicker(p.cfg.HealthCheckInterval)
+	defer ticker.Stop()
+
+	fails := make([]int, len(p.workers))
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-ticker.C:
+			if p.closing.Load() {
+				return
+			}
+			for i, w := range p.workers {
+				if !w.ready.Load() || w.draining.Load() {
+					fails[i] = 0
+					continue
+				}
+				if p.pingWorker(w) {
+					fails[i] = 0
+					continue
+				}
+				fails[i]++
+				if fails[i] >= healthFailThreshold {
+					fails[i] = 0
+					w.ready.Store(false)
+					w.mu.Lock()
+					cmd := w.cmd
+					w.mu.Unlock()
+					if cmd != nil && cmd.Process != nil && !p.closing.Load() {
+						p.cfg.Logger.Warn("nextgin: worker stalled health probe; killing", "worker", w.id)
+						_ = cmd.Process.Kill()
+					}
+				}
+			}
+		}
+	}
+}
+
+func (p *Pool) pingWorker(w *worker) bool {
+	ctx, cancel := context.WithTimeout(p.ctx, healthProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://nextgin-worker"+workerPingPath, nil)
+	if err != nil {
+		return false
+	}
+	client := &http.Client{Transport: w.tr, Timeout: healthProbeTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode < 500
+}
+
+func (p *Pool) maybeRecycle(w *worker) {
+	if len(p.workers) <= 1 || p.readyCount() <= 1 || p.closing.Load() {
+		return
+	}
+	if !p.recycling.CompareAndSwap(false, true) {
+		return
+	}
+	w.draining.Store(true)
+	w.ready.Store(false)
+	p.wg.Add(1)
+	go p.drainAndRecycle(w)
+}
+
+func (p *Pool) drainAndRecycle(w *worker) {
+	defer p.wg.Done()
+	defer p.recycling.Store(false)
+
+	deadline := time.Now().Add(p.cfg.ShutdownGrace)
+	for w.inFlight.Load() > 0 && time.Now().Before(deadline) && !p.closing.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	w.mu.Lock()
+	cmd := w.cmd
+	w.mu.Unlock()
+	if cmd != nil && cmd.Process != nil && !p.closing.Load() {
+		p.cfg.Logger.Info("nextgin: recycling worker after max requests", "worker", w.id, "served", w.served.Load())
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
+}
+
 func (p *Pool) readyCount() int {
 	n := 0
 	for _, w := range p.workers {
@@ -414,36 +606,94 @@ func (p *Pool) readyCount() int {
 	return n
 }
 
-// pick returns the next ready worker in round-robin order, or nil.
+// warmupWorker hits configured WarmupPaths over UDS before traffic arrives.
+func (p *Pool) warmupWorker(w *worker) {
+	if len(p.cfg.WarmupPaths) == 0 {
+		return
+	}
+	client := &http.Client{
+		Transport: w.tr,
+		Timeout:   5 * time.Second,
+	}
+	for _, rawPath := range p.cfg.WarmupPaths {
+		if rawPath == "" {
+			continue
+		}
+		if rawPath[0] != '/' {
+			rawPath = "/" + rawPath
+		}
+		req, err := http.NewRequestWithContext(p.ctx, http.MethodGet, "http://nextgin-worker"+rawPath, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			p.cfg.Logger.Warn("nextgin: worker warmup failed", "worker", w.id, "path", rawPath, "err", err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
+// pick returns the least-loaded ready worker with round-robin tie-breaking.
 func (p *Pool) pick() *worker {
 	n := uint64(len(p.workers))
 	start := p.rr.Add(1)
+	maxInFlight := int64(p.cfg.MaxInFlightPerWorker)
+	var best *worker
+	var bestLoad int64
 	for i := uint64(0); i < n; i++ {
-		if w := p.workers[(start+i)%n]; w.ready.Load() {
-			return w
+		w := p.workers[(start+i)%n]
+		if !w.ready.Load() || w.draining.Load() {
+			continue
+		}
+		load := w.inFlight.Load()
+		if maxInFlight > 0 && load >= maxInFlight {
+			continue
+		}
+		if best == nil || load < bestLoad {
+			best = w
+			bestLoad = load
+			if load == 0 {
+				break
+			}
 		}
 	}
-	return nil
+	return best
 }
 
 // ServeHTTP proxies the request to a ready worker, waiting briefly if all
-// workers are restarting.
+// workers are restarting or at MaxInFlightPerWorker capacity.
 func (p *Pool) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 	w := p.pick()
 	if w == nil {
-		deadline := time.NewTimer(5 * time.Second)
+		saturated := p.cfg.MaxInFlightPerWorker > 0 && p.readyCount() > 0
+		waitDur := 5 * time.Second
+		if saturated {
+			waitDur = p.cfg.QueueTimeout
+		}
+		deadline := time.NewTimer(waitDur)
 		defer deadline.Stop()
 		for w == nil {
 			p.readyMu.Lock()
-			ch := p.readyCh
+			rch := p.readyCh
 			p.readyMu.Unlock()
+			p.slotMu.Lock()
+			sch := p.slotCh
+			p.slotMu.Unlock()
 			if w = p.pick(); w != nil {
 				break
 			}
 			select {
-			case <-ch:
+			case <-rch:
+				w = p.pick()
+			case <-sch:
 				w = p.pick()
 			case <-deadline.C:
+				if saturated {
+					rw.Header().Set("Retry-After", "1")
+				}
 				http.Error(rw, "Service Unavailable", http.StatusServiceUnavailable)
 				return
 			case <-r.Context().Done():
@@ -451,7 +701,41 @@ func (p *Pool) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	w.inFlight.Add(1)
+	w.totalRequests.Add(1)
+	defer func() {
+		w.inFlight.Add(-1)
+		if p.cfg.MaxInFlightPerWorker > 0 {
+			p.signalSlot()
+		}
+		if p.cfg.MaxWorkerRequests > 0 && w.served.Add(1) >= p.cfg.MaxWorkerRequests {
+			p.maybeRecycle(w)
+		}
+	}()
 	w.proxy.ServeHTTP(rw, r)
+}
+
+// Stats returns a snapshot of worker pool liveness and request counters.
+func (p *Pool) Stats() *PoolStats {
+	now := time.Now()
+	out := &PoolStats{Workers: make([]WorkerStats, 0, len(p.workers))}
+	for _, w := range p.workers {
+		var uptime float64
+		if ns := w.startedAt.Load(); ns > 0 {
+			uptime = now.Sub(time.Unix(0, ns)).Seconds()
+		}
+		out.Workers = append(out.Workers, WorkerStats{
+			ID:            w.id,
+			Ready:         w.ready.Load(),
+			Draining:      w.draining.Load(),
+			InFlight:      w.inFlight.Load(),
+			RequestsTotal: w.totalRequests.Load(),
+			ErrorsTotal:   w.totalErrors.Load(),
+			RestartsTotal: w.restarts.Load(),
+			UptimeSeconds: uptime,
+		})
+	}
+	return out
 }
 
 // Close stops all workers gracefully and removes their sockets.

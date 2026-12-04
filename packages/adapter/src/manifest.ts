@@ -23,6 +23,8 @@ export interface PrerenderEntry {
   file: string
   status: number
   headers: HeaderMap
+  rscFile?: string
+  rscHeaders?: HeaderMap
 }
 
 export type BypassKind = 'headers' | 'redirect' | 'rewrite' | 'middleware'
@@ -295,6 +297,16 @@ export function buildManifest(ctx: BuildContextLike, opts: BuildManifestOptions)
   }
 
   const expire = ctx.config.expireTime ?? 31536000
+  const rscSiblings = new Map<string, PrerenderOutput>()
+  for (const p of ctx.outputs.prerenders) {
+    if (p.routeType || !p.pathname.endsWith('.rsc') || p.pathname.includes('.segments/') || !p.fallback?.filePath) {
+      continue
+    }
+    const decoded = safeDecode(p.pathname)
+    const basePath = decoded === '/index.rsc' ? '/' : decoded.slice(0, -'.rsc'.length)
+    rscSiblings.set(basePath, p)
+  }
+
   const prerendered: PrerenderEntry[] = []
   const skippedPrerenders: SkippedPrerender[] = []
   for (const p of ctx.outputs.prerenders) {
@@ -314,8 +326,24 @@ export function buildManifest(ctx: BuildContextLike, opts: BuildManifestOptions)
     headers['x-nextjs-cache'] = 'HIT'
     const pathname = safeDecode(p.pathname)
     const file = prerenderFileName(pathname, fb.filePath!)
-    prerendered.push({ pathname, file, status: fb.initialStatus ?? 200, headers })
+    const entry: PrerenderEntry = { pathname, file, status: fb.initialStatus ?? 200, headers }
     copies.push({ from: fb.filePath!, to: file })
+
+    const rscSib = rscSiblings.get(pathname)
+    if (rscSib?.fallback?.filePath) {
+      const rscHeaders: HeaderMap = {}
+      for (const [k, v] of Object.entries(rscSib.fallback.initialHeaders ?? {})) {
+        if (!INTERNAL_HEADERS.has(k.toLowerCase())) rscHeaders[k.toLowerCase()] = v
+      }
+      rscHeaders['cache-control'] = `s-maxage=${expire}`
+      rscHeaders['x-nextjs-cache'] = 'HIT'
+      const rscFile = prerenderFileName(pathname, rscSib.fallback.filePath)
+      entry.rscFile = rscFile
+      entry.rscHeaders = rscHeaders
+      copies.push({ from: rscSib.fallback.filePath, to: rscFile })
+    }
+
+    prerendered.push(entry)
   }
 
   const workerDir = toPosix(opts.workerDir)

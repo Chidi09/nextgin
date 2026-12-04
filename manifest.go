@@ -43,10 +43,12 @@ type StaticFile struct {
 
 // Prerender is a fully static (revalidate=false) page or route response.
 type Prerender struct {
-	Pathname string                  `json:"pathname"`
-	File     string                  `json:"file"`
-	Status   int                     `json:"status"`
-	Headers  map[string]HeaderValues `json:"headers"`
+	Pathname   string                  `json:"pathname"`
+	File       string                  `json:"file"`
+	Status     int                     `json:"status"`
+	Headers    map[string]HeaderValues `json:"headers"`
+	RSCFile    string                  `json:"rscFile,omitempty"`
+	RSCHeaders map[string]HeaderValues `json:"rscHeaders,omitempty"`
 }
 
 // BypassRule is a Next.js routing rule (header, redirect, rewrite or

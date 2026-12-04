@@ -4,6 +4,8 @@ import { detectTarget } from './targets.js'
 
 export type { NextGinAdapterOptions } from './options.js'
 export type { NextGinManifest } from './manifest.js'
+export { SSR_CONTEXT_HEADER, readSSRContext, type HeaderGetter } from './ssr.js'
+export { internalFetch, type InternalFetchInit } from './internal-fetch.js'
 
 /**
  * Returns the module path to pass to `adapterPath` in next.config, or

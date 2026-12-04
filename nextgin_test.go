@@ -53,6 +53,12 @@ func runFakeWorker() {
 		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
 	})
 	mux.HandleFunc("/crash", func(w http.ResponseWriter, r *http.Request) { os.Exit(3) })
+	mux.HandleFunc("/_nextgin/worker-ping", func(w http.ResponseWriter, r *http.Request) {
+		if os.Getenv("NEXTGIN_FAKE_WEDGED") == "1" {
+			time.Sleep(5 * time.Second)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "pid=%d method=%s host=%s xfh=%s xfp=%s path=%s",
 			os.Getpid(), r.Method, r.Host, r.Header.Get("X-Forwarded-Host"), r.Header.Get("X-Forwarded-Proto"), r.URL.RequestURI())
@@ -522,4 +528,70 @@ func TestNewHTTPServerTimeouts(t *testing.T) {
 			t.Fatalf("unexpected overridden timeouts: %+v", srv)
 		}
 	})
+}
+
+func TestHandlerPrerenderedRSC(t *testing.T) {
+	rscManifest := `{
+  "version": 1, "buildId": "b1", "nextVersion": "16.4.6", "basePath": "", "trailingSlash": false,
+  "worker": {"dir": "server", "entry": "server/nextgin-worker.cjs"},
+  "staticFiles": [],
+  "prerendered": [
+    {"pathname": "/", "file": "prerendered/index.html", "status": 200,
+     "headers": {"content-type": "text/html; charset=utf-8"},
+     "rscFile": "prerendered/index.rsc",
+     "rscHeaders": {"content-type": "text/x-component", "cache-control": "s-maxage=31536000"}}
+  ],
+  "bypass": []
+}`
+	m, err := ParseManifest([]byte(rscManifest))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsys := fstest.MapFS{
+		"prerendered/index.html": {Data: []byte("<html>home</html>")},
+		"prerendered/index.rsc":  {Data: []byte("0:[\"$\",\"div\",null,{\"children\":\"home\"}]\n")},
+	}
+	var workerCalls int
+	h, err := NewHandler(m, fsys, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		workerCalls++
+		w.WriteHeader(http.StatusOK)
+		io.WriteString(w, "worker")
+	}), HandlerOptions{DebugHeaders: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RSC: 1 with ?_rsc=1 -> served by Go (prerendered-rsc)
+	req := httptest.NewRequest(http.MethodGet, "/?_rsc=abc", nil)
+	req.Header.Set("RSC", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Header().Get("X-Nextgin-Source") != "prerendered-rsc" {
+		t.Fatalf("source = %q, want prerendered-rsc", rec.Header().Get("X-Nextgin-Source"))
+	}
+	if rec.Header().Get("Content-Type") != "text/x-component" {
+		t.Fatalf("Content-Type = %q", rec.Header().Get("Content-Type"))
+	}
+	if workerCalls != 0 {
+		t.Fatalf("workerCalls = %d, want 0", workerCalls)
+	}
+
+	// 2. Bare RSC: 1 without ?_rsc -> forwarded to worker
+	reqBare := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqBare.Header.Set("RSC", "1")
+	recBare := httptest.NewRecorder()
+	h.ServeHTTP(recBare, reqBare)
+	if recBare.Header().Get("X-Nextgin-Source") != "worker" || workerCalls != 1 {
+		t.Fatalf("bare RSC should hit worker: source=%q calls=%d", recBare.Header().Get("X-Nextgin-Source"), workerCalls)
+	}
+
+	// 3. Segment prefetch header -> forwarded to worker
+	reqSeg := httptest.NewRequest(http.MethodGet, "/?_rsc=abc", nil)
+	reqSeg.Header.Set("RSC", "1")
+	reqSeg.Header.Set("Next-Router-Segment-Prefetch", "/_tree")
+	recSeg := httptest.NewRecorder()
+	h.ServeHTTP(recSeg, reqSeg)
+	if recSeg.Header().Get("X-Nextgin-Source") != "worker" || workerCalls != 2 {
+		t.Fatalf("segment prefetch should hit worker: source=%q calls=%d", recSeg.Header().Get("X-Nextgin-Source"), workerCalls)
+	}
 }

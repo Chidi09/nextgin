@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -23,9 +24,14 @@ type HandlerOptions struct {
 	// static ones. Enable this if you call revalidatePath/revalidateTag on
 	// pages that were prerendered with revalidate=false.
 	DisablePrerendered bool
+	// DisableCompression disables Go-side gzip compression.
+	DisableCompression bool
 	// DebugHeaders adds `X-Nextgin-Source: static|prerendered|worker` to
 	// responses so you can see which layer answered.
 	DebugHeaders bool
+	// SSRCache enables optional Go-side micro-caching and singleflight
+	// coalescing for dynamic / ISR responses from Next.js workers.
+	SSRCache *SSRCacheConfig
 }
 
 // Handler is the engine-agnostic core: an http.Handler that serves build
@@ -40,16 +46,28 @@ type Handler struct {
 	assets   fs.FS
 	upstream http.Handler
 	opts     HandlerOptions
+	cache    *ssrCache
 
 	static    map[string]*StaticFile
 	pre       map[string]*prerendered
 	nextBuild string // basePath + "/_next/static/"
+
+	staticHits         atomic.Int64
+	prerenderedHits    atomic.Int64
+	prerenderedRSCHits atomic.Int64
+	workerForwards     atomic.Int64
 }
 
 type prerendered struct {
-	entry *Prerender
-	body  []byte
-	etag  string
+	entry       *Prerender
+	body        []byte
+	etag        string
+	gzipBody    []byte
+	gzipETag    string
+	rscBody     []byte
+	rscETag     string
+	rscGzipBody []byte
+	rscGzipETag string
 }
 
 // NewHandler builds the core handler. assets is the .nextgin directory (or an
@@ -65,6 +83,9 @@ func NewHandler(m *Manifest, assets fs.FS, upstream http.Handler, opts HandlerOp
 		pre:       make(map[string]*prerendered, len(m.Prerendered)),
 		nextBuild: m.BasePath + "/_next/static/",
 	}
+	if opts.SSRCache != nil && opts.SSRCache.Enabled {
+		h.cache = newSSRCache(*opts.SSRCache)
+	}
 	for i := range m.StaticFiles {
 		f := &m.StaticFiles[i]
 		h.static[f.Pathname] = f
@@ -78,11 +99,39 @@ func NewHandler(m *Manifest, assets fs.FS, upstream http.Handler, opts HandlerOp
 				return nil, fmt.Errorf("nextgin: prerendered %s: %w", e.Pathname, err)
 			}
 			sum := sha256.Sum256(body)
-			h.pre[e.Pathname] = &prerendered{
-				entry: e,
-				body:  body,
-				etag:  `"` + base64.RawURLEncoding.EncodeToString(sum[:16]) + `"`,
+			etag := `"` + base64.RawURLEncoding.EncodeToString(sum[:16]) + `"`
+			var gzBody []byte
+			var gzETag string
+			if !opts.DisableCompression {
+				if gb, ok := gzipBytes(body); ok {
+					gzBody = gb
+					gzETag = gzipETag(etag)
+				}
 			}
+			pr := &prerendered{
+				entry:    e,
+				body:     body,
+				etag:     etag,
+				gzipBody: gzBody,
+				gzipETag: gzETag,
+			}
+			if e.RSCFile != "" {
+				rscBody, err := fs.ReadFile(assets, e.RSCFile)
+				if err != nil {
+					return nil, fmt.Errorf("nextgin: prerendered rsc %s: %w", e.Pathname, err)
+				}
+				rsum := sha256.Sum256(rscBody)
+				rETag := `"` + base64.RawURLEncoding.EncodeToString(rsum[:16]) + `"`
+				pr.rscBody = rscBody
+				pr.rscETag = rETag
+				if !opts.DisableCompression {
+					if gb, ok := gzipBytes(rscBody); ok {
+						pr.rscGzipBody = gb
+						pr.rscGzipETag = gzipETag(rETag)
+					}
+				}
+			}
+			h.pre[e.Pathname] = pr
 		}
 	}
 	return h, nil
@@ -96,7 +145,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isRSCRequest(r) {
-		// Client navigations/prefetches: Next.js picks the right RSC payload.
+		p := r.URL.Path
+		if h.canServeStaticRSC(r) {
+			if pr, ok := h.pre[p]; ok && len(pr.rscBody) > 0 {
+				if extra, bypass := h.m.evaluate(p); !bypass {
+					h.servePrerenderedRSC(w, r, pr, extra)
+					return
+				}
+			}
+		}
+		// Dynamic RSC navigations/prefetches/actions go to the worker.
 		h.forward(w, r)
 		return
 	}
@@ -131,6 +189,16 @@ func (h *Handler) source(w http.ResponseWriter, s string) {
 }
 
 func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
+	h.workerForwards.Add(1)
+	if !h.opts.DisableCompression && acceptsGzip(r) {
+		gzw := newGzipResponseWriter(w)
+		defer gzw.Close()
+		w = gzw
+	}
+	if h.cache != nil && h.cache.canUseCache(r) {
+		h.cache.serve(w, r, h.upstream, h.opts.DebugHeaders)
+		return
+	}
 	h.source(w, "worker")
 	if h.upstream == nil {
 		http.NotFound(w, r)
@@ -139,10 +207,44 @@ func (h *Handler) forward(w http.ResponseWriter, r *http.Request) {
 	h.upstream.ServeHTTP(w, r)
 }
 
+// Stats returns a snapshot of handler routing and SSR cache counters.
+func (h *Handler) Stats() *HandlerStats {
+	out := &HandlerStats{
+		StaticHits:         h.staticHits.Load(),
+		PrerenderedHits:    h.prerenderedHits.Load(),
+		PrerenderedRSCHits: h.prerenderedRSCHits.Load(),
+		WorkerForwards:     h.workerForwards.Load(),
+	}
+	if h.cache != nil {
+		out.Cache = h.cache.Stats()
+	}
+	return out
+}
+
+// PurgeSSRCache evicts cached SSR entries whose path starts with prefix, or
+// clears the entire SSR cache when prefix is empty.
+func (h *Handler) PurgeSSRCache(prefix string) {
+	if h.cache != nil {
+		h.cache.Purge(prefix)
+	}
+}
+
 func isRSCRequest(r *http.Request) bool {
 	return r.Header.Get("RSC") == "1" ||
 		r.Header.Get("Next-Action") != "" ||
 		r.URL.Query().Has("_rsc")
+}
+
+func (h *Handler) canServeStaticRSC(r *http.Request) bool {
+	if r.Header.Get("RSC") != "1" || !r.URL.Query().Has("_rsc") {
+		return false
+	}
+	if r.Header.Get("Next-Action") != "" ||
+		r.Header.Get("Next-Router-Segment-Prefetch") != "" ||
+		r.Header.Get("Next-Router-State-Tree") != "" {
+		return false
+	}
+	return h.canServePrerendered(r)
 }
 
 func (h *Handler) canServePrerendered(r *http.Request) bool {
@@ -179,6 +281,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request, f *StaticF
 	}
 	setHeaders(w, f.Headers, extra)
 	h.source(w, "static")
+	h.staticHits.Add(1)
 	if rs, ok := file.(io.ReadSeeker); ok {
 		// Content-Type is derived from the file name when not set.
 		http.ServeContent(w, r, path.Base(f.File), modTime, rs)
@@ -192,9 +295,39 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request, f *StaticF
 	http.ServeContent(w, r, path.Base(f.File), modTime, bytes.NewReader(body))
 }
 
+func (h *Handler) servePrerenderedRSC(w http.ResponseWriter, r *http.Request, pr *prerendered, extra http.Header) {
+	setHeaders(w, pr.entry.RSCHeaders, extra)
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/x-component")
+	}
+	h.source(w, "prerendered-rsc")
+	h.prerenderedRSCHits.Add(1)
+	if !h.opts.DisableCompression {
+		appendVary(w.Header(), "Accept-Encoding")
+		if len(pr.rscGzipBody) > 0 && acceptsGzip(r) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", pr.rscGzipETag)
+			http.ServeContent(w, r, path.Base(pr.entry.RSCFile), time.Time{}, bytes.NewReader(pr.rscGzipBody))
+			return
+		}
+	}
+	w.Header().Set("ETag", pr.rscETag)
+	http.ServeContent(w, r, path.Base(pr.entry.RSCFile), time.Time{}, bytes.NewReader(pr.rscBody))
+}
+
 func (h *Handler) servePrerendered(w http.ResponseWriter, r *http.Request, pr *prerendered, extra http.Header) {
 	setHeaders(w, pr.entry.Headers, extra)
 	h.source(w, "prerendered")
+	h.prerenderedHits.Add(1)
+	if !h.opts.DisableCompression {
+		appendVary(w.Header(), "Accept-Encoding")
+		if len(pr.gzipBody) > 0 && acceptsGzip(r) {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", pr.gzipETag)
+			http.ServeContent(w, r, path.Base(pr.entry.File), time.Time{}, bytes.NewReader(pr.gzipBody))
+			return
+		}
+	}
 	w.Header().Set("ETag", pr.etag)
 	// ServeContent handles If-None-Match, Range and HEAD, and always writes
 	// an explicit status (important under Gin's NoRoute, which presets 404).

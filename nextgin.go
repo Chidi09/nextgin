@@ -39,6 +39,10 @@ const DevURLEnv = "NEXTGIN_DEV_URL"
 // Go API routes.
 const InternalURLEnv = "NEXTGIN_INTERNAL_URL"
 
+// InternalSockEnv is set for selfhost workers to an internal 0600 Unix domain
+// socket serving the Go Router directly without TCP loopback overhead.
+const InternalSockEnv = "NEXTGIN_INTERNAL_SOCK"
+
 // Config configures a Frontend / App.
 type Config struct {
 	// Workers is the number of Next.js worker processes.
@@ -54,6 +58,9 @@ type Config struct {
 	// DisablePrerendered sends all page requests to Next.js. See
 	// HandlerOptions.DisablePrerendered.
 	DisablePrerendered bool
+	// DisableCompression disables Go-side gzip compression on selfhost
+	// (pre-compressed prerendered pages and streaming gzip for dynamic SSR).
+	DisableCompression bool
 	// DebugHeaders adds X-Nextgin-Source to responses. Defaults to
 	// $NEXTGIN_DEBUG_HEADERS == "1".
 	DebugHeaders bool
@@ -66,6 +73,33 @@ type Config struct {
 	StartupTimeout time.Duration
 	// ShutdownGrace bounds in-flight requests on Close. Default 10s.
 	ShutdownGrace time.Duration
+	// WarmupPaths lists routes (e.g. "/", "/todos") hit on each worker over
+	// UDS after boot and before marking it ready for traffic, eliminating
+	// cold module-load latency spikes.
+	WarmupPaths []string
+	// EnableStatsRoute registers GET /_nextgin/stats guarded by RequireInternal().
+	EnableStatsRoute bool
+	// SSRCache configures optional Go-side micro-caching (s-maxage /
+	// stale-while-revalidate) and singleflight coalescing for dynamic SSR
+	// responses from Next.js workers.
+	SSRCache *SSRCacheConfig
+	// RewriteWorkerRequest optionally customizes outbound worker requests after
+	// nextgin strips untrusted internal headers and injects SSR context.
+	RewriteWorkerRequest func(out, in *http.Request)
+	// MaxInFlightPerWorker caps concurrent requests per worker (0 = unlimited).
+	// When all ready workers are at capacity, requests wait up to QueueTimeout
+	// before receiving 503 Service Unavailable.
+	MaxInFlightPerWorker int
+	// QueueTimeout bounds how long requests wait for a worker slot when
+	// MaxInFlightPerWorker is set. Default 2s.
+	QueueTimeout time.Duration
+	// HealthCheckInterval probes each worker's event loop on
+	// /_nextgin/worker-ping and restarts workers that fail 3 consecutive probes.
+	// 0 disables active probing.
+	HealthCheckInterval time.Duration
+	// MaxWorkerRequests triggers zero-downtime rolling worker recycling after
+	// a worker serves this many requests (when >1 worker is ready). 0 disables.
+	MaxWorkerRequests int64
 	// CronTimeout is the per-run timeout for scheduled jobs on the selfhost
 	// and backend targets. Default 5m.
 	CronTimeout time.Duration
@@ -101,12 +135,14 @@ type Config struct {
 // App is the top-level integration: register API routes on Router, then call
 // MountFrontend so every unmatched request falls through to Next.js.
 type App struct {
-	Router   *Router
-	Frontend *Frontend
-	cfg      Config
-	target   TargetKind
-	jobs     []CronJob
-	jobNames map[string]bool
+	Router       *Router
+	Frontend     *Frontend
+	cfg          Config
+	target       TargetKind
+	jobs         []CronJob
+	jobNames     map[string]bool
+	internalSock string
+	internalSrv  *http.Server
 }
 
 // New creates an App serving the .nextgin output in dir.
@@ -118,13 +154,6 @@ func New(dir string, cfg Config) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	var f *Frontend
-	if !exportMode() {
-		f, err = initFrontend(dir, cfg, target)
-		if err != nil {
-			return nil, err
-		}
-	}
 	r := cfg.Router
 	if r == nil {
 		r = NewRouter()
@@ -133,7 +162,27 @@ func New(dir string, cfg Config) (*App, error) {
 	r.GET(HealthPath, func(w http.ResponseWriter, _ *http.Request) {
 		WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
-	return &App{Router: r, Frontend: f, cfg: cfg, target: target}, nil
+
+	app := &App{Router: r, cfg: cfg, target: target}
+	if cfg.EnableStatsRoute {
+		r.GET(StatsPath, RequireInternal()(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			WriteJSON(w, http.StatusOK, app.Stats())
+		})).ServeHTTP)
+	}
+	if !exportMode() {
+		if target == TargetSelfhost && cfg.DevURL == "" && os.Getenv(DevURLEnv) == "" {
+			if err := app.startInternalSocket(); err != nil {
+				return nil, err
+			}
+		}
+		f, err := initFrontend(dir, app.cfg, target)
+		if err != nil {
+			_ = app.closeInternalSocket()
+			return nil, err
+		}
+		app.Frontend = f
+	}
+	return app, nil
 }
 
 // Handler returns the engine-agnostic http.Handler for use with net/http or
@@ -166,12 +215,33 @@ func (a *App) Run(addr string) error {
 	return a.runTarget(addr)
 }
 
-// Close stops the Next.js workers.
+// Close stops the Next.js workers and internal API Unix socket.
 func (a *App) Close() error {
-	if a.Frontend == nil {
-		return nil
+	var firstErr error
+	if a.Frontend != nil {
+		firstErr = a.Frontend.Close()
 	}
-	return a.Frontend.Close()
+	if err := a.closeInternalSocket(); firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// PurgeSSRCache evicts cached SSR entries whose path starts with prefix, or
+// clears the entire SSR cache when prefix is empty.
+func (a *App) PurgeSSRCache(prefix string) {
+	if a.Frontend == nil {
+		return
+	}
+	a.Frontend.PurgeSSRCache(prefix)
+}
+
+// Stats returns a snapshot of worker pool, handler, and SSR cache metrics.
+func (a *App) Stats() RuntimeStats {
+	if a.Frontend == nil {
+		return RuntimeStats{}
+	}
+	return a.Frontend.Stats()
 }
 
 func (c Config) loggerOrDefault() *slog.Logger {

@@ -54,6 +54,11 @@ initialize({
 })
   .then(({ requestHandler, upgradeHandler }) => {
     server.on('request', (req, res) => {
+      if (req.url === '/_nextgin/worker-ping' && req.method === 'GET') {
+        res.statusCode = 204
+        res.end()
+        return
+      }
       Promise.resolve(requestHandler(req, res)).catch((err) => {
         console.error('[nextgin-worker] request failed', err)
         if (!res.headersSent) res.statusCode = 500

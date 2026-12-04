@@ -39,7 +39,7 @@ const adapter = {
     if (config.output === 'export') {
       throw new Error('[nextgin] `output: "export"` is not supported; nextgin needs the standalone server.')
     }
-    return { ...config, output: 'standalone' }
+    return { ...config, output: 'standalone', compress: config.compress ?? false }
   },
 
   async onBuildComplete(ctx: AdapterContext) {
